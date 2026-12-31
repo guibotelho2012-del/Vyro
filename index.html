@@ -192,24 +192,125 @@ const Store={db:null,mem:{projects:new Map(),media:new Map()},
   async del(s,id){this.mem[s].delete(id);if(this.db)try{await this.tx(s,'readwrite',o=>o.delete(id))}catch(e){}}
 };
 
+/* ========= Decodificador próprio =========
+   Algumas telas (como a prévia de arquivos do app do Claude) bloqueiam o player de vídeo. Aqui o VYRO lê os bytes do arquivo
+   e decodifica com WebCodecs, desenhando num canvas que se comporta como um <video> (mudo; o som já vem do Web Audio). */
+const Demux={
+  async mp4(file){let pos=0,moov=null;const moofs=[];
+    while(pos+8<=file.size){const hd=new Uint8Array(await file.slice(pos,pos+16).arrayBuffer());let size=be(hd,0);const type=String.fromCharCode(...hd.subarray(4,8));if(size===1)size=be(hd,8,8);if(size===0)size=file.size-pos;if(size<8)break;
+      if(type==='moov')moov=new Uint8Array(await file.slice(pos,pos+size).arrayBuffer());if(type==='moof')moofs.push([pos,size]);pos+=size}
+    if(!moov)throw new Error('arquivo sem índice (download incompleto?)');
+    const type4=p=>String.fromCharCode(...moov.subarray(p,p+4)),s32=(b,p)=>be(b,p)|0;
+    for(const trak of boxes(moov,8).filter(x=>x.type==='trak')){const mdia=child(moov,trak,'mdia'),hdlr=child(moov,mdia,'hdlr');if(!hdlr||type4(hdlr.body+8)!=='vide')continue;
+      const tkhd=child(moov,trak,'tkhd'),mdhd=child(moov,mdia,'mdhd'),stbl=child(moov,mdia,'minf','stbl'),get=n=>child(moov,stbl,n),v1=moov[tkhd.body]===1;
+      const id=be(moov,tkhd.body+(v1?20:12)),mx=tkhd.body+(v1?52:40),a=s32(moov,mx),b=s32(moov,mx+4),rot=a===0?(b>0?90:270):a<0?180:0;
+      const scale=be(moov,mdhd.body+(moov[mdhd.body]===1?20:12)),stsd=get('stsd'),entry=boxes(moov,stsd.body+8,stsd.end)[0],w=be(moov,entry.body+24,2),hh=be(moov,entry.body+26,2);
+      const cfg=boxes(moov,entry.body+78,entry.end).find(x=>/^(avcC|hvcC|vpcC|av1C)$/.test(x.type)),codec=this.codec(entry.type,cfg&&moov.subarray(cfg.body,cfg.end));
+      const description=cfg&&/avcC|hvcC/.test(cfg.type)?moov.slice(cfg.body,cfg.end):undefined,samples=[];
+      const stsz=get('stsz'),n=stsz?be(moov,stsz.body+8):0;
+      if(n){const fixed=be(moov,stsz.body+4),stts=get('stts'),ctts=get('ctts'),stss=get('stss'),stsc=get('stsc'),co=get('stco')||get('co64'),wide=co.type==='co64'?8:4;
+        const run=(box,fn)=>{let out=[];if(box)for(let i=0,c=be(moov,box.body+4);i<c;i++){const k=be(moov,box.body+8+i*8),d=fn(moov,box.body+12+i*8);for(let j=0;j<k&&out.length<n;j++)out.push(d)}return out};
+        const durs=run(stts,be),cts=run(ctts,s32),keys=stss?new Set(Array.from({length:be(moov,stss.body+4)},(_,i)=>be(moov,stss.body+8+i*4)-1)):null;
+        const nc=be(moov,co.body+4),ne=be(moov,stsc.body+4);let s=0,e=0,dts=0;
+        for(let c=0;c<nc&&s<n;c++){while(e+1<ne&&c+1>=be(moov,stsc.body+8+(e+1)*12))e++;const per=be(moov,stsc.body+12+e*12);let off=be(moov,co.body+8+c*wide,wide);
+          for(let j=0;j<per&&s<n;j++,s++){const size=fixed||be(moov,stsz.body+12+s*4);samples.push({off,size,t:(dts+(cts[s]||0))/scale,d:(durs[s]||0)/scale,key:keys?keys.has(s):true});off+=size;dts+=durs[s]||0}}}
+      else{/* MP4 fragmentado (gravações de tela e de apps) */
+        const trex=child(moov,boxes(moov,8).find(x=>x.type==='mvex'),'trex'),def={d:trex?be(moov,trex.body+12):0,z:trex?be(moov,trex.body+16):0,f:trex?be(moov,trex.body+20):0};let dts=0;
+        for(const[at,len]of moofs){const m=new Uint8Array(await file.slice(at,at+len).arrayBuffer());
+          for(const traf of boxes(m,8).filter(x=>x.type==='traf')){const tfhd=child(m,traf,'tfhd');if(be(m,tfhd.body+4)!==id)continue;const tf=be(m,tfhd.body+1,3);let p=tfhd.body+8,base=at,d=def.d,z=def.z,f=def.f;
+            if(tf&1){base=be(m,p,8);p+=8}if(tf&2)p+=4;if(tf&8){d=be(m,p);p+=4}if(tf&16){z=be(m,p);p+=4}if(tf&32)f=be(m,p);
+            const tfdt=child(m,traf,'tfdt');if(tfdt)dts=be(m,tfdt.body+4,m[tfdt.body]===1?8:4);let off=base;
+            for(const tr of boxes(m,traf.body,traf.end).filter(x=>x.type==='trun')){const rf=be(m,tr.body+1,3),count=be(m,tr.body+4);let q=tr.body+8,first=null;if(rf&1){off=base+s32(m,q);q+=4}if(rf&4){first=be(m,q);q+=4}
+              for(let i=0;i<count;i++){let sd=d,sz=z,sf=i===0&&first!=null?first:f,c=0;if(rf&256){sd=be(m,q);q+=4}if(rf&512){sz=be(m,q);q+=4}if(rf&1024){sf=be(m,q);q+=4}if(rf&2048){c=s32(m,q);q+=4}
+                samples.push({off,size:sz,t:(dts+c)/scale,d:sd/scale,key:!(sf&65536)});off+=sz;dts+=sd}}}}}
+      if(!samples.length)throw new Error('não há quadros neste arquivo');
+      for(const s of samples)s.data=file.slice(s.off,s.off+s.size);
+      return{codec,description,w,h:hh,rot,samples}}
+    throw new Error('não há imagem neste arquivo')},
+  async mkv(file){const v=(await readMKV(file)).find(t=>t.type===1);if(!v||!v.samples.length)throw new Error('não há faixa de vídeo legível');
+    const codec={'V_MPEG4/ISO/AVC':()=>this.codec('avc1',v.priv),'V_MPEGH/ISO/HEVC':()=>this.codec('hvc1',v.priv),V_VP9:()=>'vp09.00.40.08',V_VP8:()=>'vp8',V_AV1:()=>'av01.0.08M.08'}[v.codec];
+    if(!codec)throw new Error('codec '+v.codec+' sem suporte');
+    return{codec:codec(),description:/AVC|HEVC/.test(v.codec)?v.priv:undefined,w:v.w,h:v.h,rot:0,samples:v.samples.map(s=>({t:s.time,d:0,key:s.key,data:v.prefix?new Blob([v.prefix,s.data]):s.data}))}},
+  codec(type,c){const hex=v=>v.toString(16).padStart(2,'0');
+    if(/^avc/.test(type)&&c)return'avc1.'+hex(c[1])+hex(c[2])+hex(c[3]);
+    if(/^(hvc|hev|dvh)/.test(type)&&c){let compat=0,x=be(c,2);for(let i=0;i<32;i++){compat=compat*2+(x&1);x>>>=1}const cons=[...c.subarray(6,12)];while(cons.length&&!cons[cons.length-1])cons.pop();
+      return`hvc1.${['','A','B','C'][c[1]>>6]}${c[1]&31}.${compat.toString(16).toUpperCase()}.${c[1]&32?'H':'L'}${c[12]}${cons.map(v=>'.'+v.toString(16).toUpperCase()).join('')}`}
+    const two=v=>String(v).padStart(2,'0');
+    if(type==='vp09')return c?`vp09.${two(c[4])}.${two(c[5])}.${two(c[6]>>4)}`:'vp09.00.40.08';
+    if(type==='av01')return c?`av01.${c[1]>>5}.${two(c[1]&31)}${c[2]&128?'H':'M'}.${c[2]&64?'10':'08'}`:'av01.0.08M.08';
+    if(type==='vp08')return'vp8';
+    throw new Error('codec '+(CODECS[type]||type)+' sem suporte')},
+  async open(blob){const type=await sniff(blob);return type==='video/webm'?this.mkv(blob):this.mp4(blob)}
+};
+
+function SoftVideo(){const cv=h('canvas',{width:2,height:2}),g=cv.getContext('2d');
+  let info,dec,time=0,base=0,rate=1,playing=false,seeking=false,ready=0,duration=NaN,dead=false,running=false,need=true,next=0,fed=0,got=0,shown=-1,flushed=false,failure=null,w=0,hh=0,q=[];
+  const emit=n=>cv.dispatchEvent(new Event(n));
+  const now=()=>playing?Math.min(duration,time+(performance.now()-base)/1000*rate):time;
+  const drop=()=>{for(const f of q)f.close();q=[]};
+  const make=()=>{if(dec&&dec.state!=='closed')dec.close();dec=new VideoDecoder({output:f=>{got++;if(dead)return f.close();q.push(f)},error:e=>{failure=e}});
+    dec.configure({codec:info.codec,codedWidth:info.w,codedHeight:info.h,description:info.description,optimizeForLatency:true})};
+  const draw=f=>{const fw=f.displayWidth,fh=f.displayHeight,turn=info.rot%180!==0,cw=turn?fh:fw,ch=turn?fw:fh;if(cv.width!==cw||cv.height!==ch){cv.width=cw;cv.height=ch}
+    g.save();g.translate(cw/2,ch/2);g.rotate(info.rot*Math.PI/180);g.drawImage(f,-fw/2,-fh/2,fw,fh);g.restore();shown=f.timestamp/1e6};
+  const keyFor=t=>{let k=0;for(const i of info.keys)if(info.samples[i].t<=t+.001)k=i;else break;return k};
+  async function pump(){if(running||dead||!info)return;running=true;let idle=performance.now();
+    try{while(!dead){const t=Math.min(now(),info.last),k=keyFor(t);
+        if(need||t<shown-.002||k>next){need=false;drop();make();next=k;fed=got=0;shown=-1;flushed=false}
+        while(q.length>1&&q[1].timestamp/1e6<=t+.001)q.shift().close();
+        const done=q.length>1||(q.length&&q[0].timestamp/1e6>=t-.001)||flushed;
+        if(q.length){const ts=q[0].timestamp/1e6;if(ts!==shown&&(seeking?done:ts<=t+.001)){draw(q[0]);idle=performance.now()}}
+        if(seeking&&done&&(shown>=0||!q.length)){seeking=false;ready=4;emit('seeked')}
+        if(!seeking&&!playing)break;
+        while(next<info.samples.length&&q.length<(playing?5:3)&&dec.decodeQueueSize<4&&fed-got<24){const s=info.samples[next];
+          dec.decode(new EncodedVideoChunk({type:s.key||next===0?'key':'delta',timestamp:Math.round(s.t*1e6),data:new Uint8Array(await s.data.arrayBuffer())}));next++;fed++;if(dead)return}
+        if(next>=info.samples.length&&!flushed){await dec.flush();flushed=true;continue}
+        if(failure)throw failure;
+        /* alguns decodificadores só soltam o quadro depois de receber mais dados */
+        if(seeking&&!q.length&&fed-got>=24&&performance.now()-idle>1500)throw new Error('o decodificador não devolveu imagem');
+        await sleep(playing?6:2)}}
+    catch(e){if(!dead){failure=e;console.warn('decodificador',e);seeking=false;cv.error={code:3,message:e.message};emit('error')}}
+    finally{running=false}}
+  cv.open=async blob=>{info=await Demux.open(blob);
+    info.keys=info.samples.map((s,i)=>s.key?i:-1).filter(i=>i>=0);if(!info.keys.length)info.keys=[0];
+    let min=Infinity,max=0;for(const s of info.samples){min=Math.min(min,s.t);max=Math.max(max,s.t)}for(const s of info.samples)s.t-=min;info.last=max-min;duration=info.last+(info.samples.length>1?info.last/(info.samples.length-1):.04);
+    if(!window.VideoDecoder)throw new Error('esta tela não tem VideoDecoder');
+    const sup=await VideoDecoder.isConfigSupported({codec:info.codec,codedWidth:info.w,codedHeight:info.h,description:info.description});if(!sup.supported)throw new Error('o aparelho não decodifica '+info.codec);
+    const turn=info.rot%180!==0;w=turn?info.h:info.w;hh=turn?info.w:info.h;ready=1;emit('loadedmetadata');
+    seeking=true;time=0;await new Promise((ok,no)=>{const t=setTimeout(()=>no(new Error('o decodificador não respondeu')),10000);
+      cv.addEventListener('seeked',()=>{clearTimeout(t);ok()},{once:true});cv.addEventListener('error',()=>{clearTimeout(t);no(new Error(failure?.message||'falha ao decodificar'))},{once:true});pump()});
+    ready=4;emit('loadeddata')};
+  Object.defineProperties(cv,{
+    currentTime:{get:now,set:v=>{time=clamp(v,0,duration||0);base=performance.now();if(info&&ready){seeking=true;pump()}}},
+    playbackRate:{get:()=>rate,set:v=>{if(playing){time=now();base=performance.now()}rate=v}},
+    duration:{get:()=>duration},videoWidth:{get:()=>w},videoHeight:{get:()=>hh},readyState:{get:()=>ready},seeking:{get:()=>seeking},paused:{get:()=>!playing}});
+  cv.play=()=>{if(!playing){base=performance.now();playing=true;pump()}return Promise.resolve()};
+  cv.pause=()=>{if(playing){time=now();playing=false}};
+  cv.load=()=>{};
+  cv.remove=()=>{dead=true;drop();if(dec&&dec.state!=='closed')dec.close();Element.prototype.remove.call(cv)};
+  cv.error=null;cv.soft=true;return cv}
+
 /* ========= Mídia ========= */
 const Media={urls:new Map(),imgs:new Map(),bufs:new Map(),
   get(id){return Store.mem.media.get(id)},
   proxyUrls:new Map(),proxyUrl(id){if(!this.proxyUrls.has(id))this.proxyUrls.set(id,URL.createObjectURL(this.get(id).proxy));return this.proxyUrls.get(id)},
   url(id){if(!this.urls.has(id))this.urls.set(id,URL.createObjectURL(this.get(id).blob));return this.urls.get(id)},
-  image(id){let i=this.imgs.get(id);if(!i){i={el:null};this.imgs.set(id,i);const im=new Image();im.onload=()=>{const k=Math.min(1,1920/Math.max(im.width,im.height));const c=h('canvas',{width:Math.round(im.width*k),height:Math.round(im.height*k)});c.getContext('2d').drawImage(im,0,0,c.width,c.height);i.el=c;Player.dirty()};im.src=this.url(id)}return i.el},
+  image(id){let i=this.imgs.get(id);if(!i){i={el:null};this.imgs.set(id,i);const put=im=>{const k=Math.min(1,1920/Math.max(im.width,im.height));const c=h('canvas',{width:Math.round(im.width*k),height:Math.round(im.height*k)});c.getContext('2d').drawImage(im,0,0,c.width,c.height);i.el=c;Player.dirty()};createImageBitmap(this.get(id).blob).then(put,()=>{const im=new Image();im.onload=()=>put(im);im.src=this.url(id)})}return i.el},
   thumb(src,w,hh){const c=h('canvas',{width:120,height:120}),k=Math.max(120/w,120/hh);c.getContext('2d').drawImage(src,(120-w*k)/2,(120-hh*k)/2,w*k,hh*k);return c.toDataURL('image/jpeg',.7)},
   once(el,ev,ms=8000){return new Promise((ok,no)=>{const t=setTimeout(()=>no(new Error('tempo esgotado')),ms);el.addEventListener(ev,()=>{clearTimeout(t);ok()},{once:true});el.addEventListener('error',()=>{clearTimeout(t);no(new Error('formato não suportado'))},{once:true})})},
   /* Algumas telas de prévia no iPhone recusam endereços blob: em vídeos.
      Por isso há três formas de entregar o arquivo ao <video>; a que funcionar fica gravada na mídia. */
   data:new WeakMap(),
   dataUrl(blob){if(!this.data.has(blob))this.data.set(blob,new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result);r.onerror=()=>no(r.error);r.readAsDataURL(blob)}));return this.data.get(blob)},
-  async attach(v,blob,mode,url){if(mode==='object')v.srcObject=blob;else if(mode==='data')v.src=await this.dataUrl(blob);else v.src=url;v.load()},
-  async probe(m,url){const modes=['url','object'];if(m.blob.size<80*1048576)modes.push('data');const log=[];let partial=null;
-    for(const mode of modes){try{await this.tryProbe(m,url,mode);if(m.thumb){m.mode=mode;return}partial=partial||mode;log.push(mode+': sem imagem legível')}catch(e){log.push(mode+': '+e.message)}}
+  element(mode){if(mode==='soft')return SoftVideo();const v=h('video',{muted:true,playsInline:true,preload:'auto'});v.setAttribute('muted','');v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');return v},
+  /* depois que o player do aparelho falhar uma vez, vai direto ao decodificador próprio */
+  blocked:false,
+  async bitmap(blob){const b=await createImageBitmap(blob);return b},
+  async attach(v,blob,mode,url){if(mode==='soft')return v.open(blob);if(mode==='object')v.srcObject=blob;else if(mode==='data')v.src=await this.dataUrl(blob);else v.src=url;v.load()},
+  async probe(m,url){let modes=['url','object'];if(m.blob.size<80*1048576)modes.push('data');if(this.blocked)modes=['url'];if(window.VideoDecoder)this.blocked?modes.unshift('soft'):modes.push('soft');const log=[];let partial=null;
+    for(const mode of modes){try{await this.tryProbe(m,url,mode);if(m.thumb){m.mode=mode;if(mode==='soft'&&log.length>=2)this.blocked=true;return}partial=partial||mode;log.push(mode+': sem imagem legível')}catch(e){log.push(mode+': '+e.message)}}
     if(partial){m.mode=partial;return}
-    const err=new Error(log.join(' | '));err.detail=err.message;throw err},
-  async tryProbe(m,url,mode){const v=h('video',{muted:true,playsInline:true,preload:'auto'});v.setAttribute('muted','');v.setAttribute('playsinline','');v.setAttribute('webkit-playsinline','');$('#pool').append(v);m.thumb='';
+    if(!window.VideoDecoder)log.push('soft: esta tela não tem VideoDecoder');log.push(`tela ${location.protocol} segura=${window.isSecureContext}`);const err=new Error(log.join(' | '));err.detail=err.message;throw err},
+  async tryProbe(m,url,mode){const v=this.element(mode);$('#pool').append(v);m.thumb='';
     try{const meta=this.once(v,'loadedmetadata',mode==='url'?12000:20000);meta.catch(()=>{});await this.attach(v,m.blob,mode,url);v.play().catch(()=>{});
       try{await meta}catch(e){throw new Error(`${e.message} (erro ${v.error?.code||0}, estado ${v.readyState}/${v.networkState})`)}
       if(!isFinite(v.duration)){v.currentTime=1e7;await this.once(v,'seeked').catch(()=>{})}
@@ -227,7 +328,7 @@ const Media={urls:new Map(),imgs:new Map(),bufs:new Map(),
     if(kind==='video'){const type=await sniff(file);if(type&&type!==file.type)m.blob=file=file.slice(0,file.size,type)}
     const url=URL.createObjectURL(file);
     try{
-      if(kind==='image'){const im=new Image();im.src=url;await this.once(im,'load');m.w=im.width;m.h=im.height;m.thumb=this.thumb(im,im.width,im.height)}
+      if(kind==='image'){let im;try{im=await createImageBitmap(file)}catch(e){im=new Image();im.src=url;await this.once(im,'load')}m.w=im.width;m.h=im.height;m.thumb=this.thumb(im,im.width,im.height)}
       else if(kind==='audio'){const b=await Sound.decode(file);if(!b)throw new Error('não encontrei áudio neste arquivo');m.duration=b.duration;this.bufs.set(m.id,Promise.resolve(b))}
       else{try{await this.probe(m,url)}catch(first){
           busy(`Convertendo ${ext.toUpperCase()} sem perder qualidade…`);
@@ -299,10 +400,10 @@ const Frames={map:new Map(),max:48,
 /* ========= Elementos de vídeo: poucos, reaproveitados por arquivo ========= */
 const Pool={map:new Map(),all:[],full:false,tick:0,
   max(){return this.full?5:4},
-  make(media){const v=h('video',{muted:true,playsInline:true,preload:'auto'});v.setAttribute('muted','');v.setAttribute('playsinline','');v._media=media;v._want=0;v._fix=0;v._seek=0;v._used=0;
+  make(media){const v=Media.element(Media.get(media).mode);v._media=media;v._want=0;v._fix=0;v._seek=0;v._used=0;
     v.onloadeddata=v.onseeked=()=>{Frames.keep(v);Player.dirty()};v.onloadedmetadata=()=>{v.currentTime=v._want;v.play().then(()=>{if(!Player.playing)v.pause()}).catch(()=>{})};
     this.load(v);$('#pool').append(v);this.all.push(v);return v},
-  load(v){const md=Media.get(v._media),proxy=!this.full&&md.proxy;v._proxy=!!proxy;Media.attach(v,proxy?md.proxy:md.blob,proxy?'url':md.mode||'url',proxy?Media.proxyUrl(v._media):Media.url(v._media)).catch(e=>console.warn(e))},
+  load(v){const md=Media.get(v._media),proxy=!this.full&&md.proxy;v._proxy=!!proxy;Media.attach(v,proxy?md.proxy:md.blob,md.mode==='soft'?'soft':proxy?'url':md.mode||'url',proxy?Media.proxyUrl(v._media):Media.url(v._media)).catch(e=>console.warn(e))},
   kill(v){this.all=this.all.filter(x=>x!==v);R.forget(v);v.onloadeddata=v.onseeked=v.onloadedmetadata=null;v.pause();v.srcObject=null;v.removeAttribute('src');v.load();v.remove()},
   drop(id){this.map.delete(id)},
   clear(){[...this.all].forEach(v=>this.kill(v));this.map.clear()},
@@ -667,7 +768,7 @@ const Exporter={opts:{short:0,fps:30,q:'high',kbps:192,sr:44100,depth:16,sync:10
 
   /* ---- resultado e salvamento ---- */
   async result(blob,ext,info){const name=(P.cur.name.replace(/[^\p{L}\p{N} _-]+/gu,'-').trim()||'vyro')+'.'+ext;if(this.last)URL.revokeObjectURL(this.last.url);const url=URL.createObjectURL(blob);this.last={blob,url,name,ext};
-    const audio=ext==='mp3'||ext==='wav',player=h(audio?'audio':'video',{src:url,controls:true,playsInline:true});const note=h('p',{class:'note'},`${name} · ${(blob.size/1048576).toFixed(1)} MB`);
+    const audio=ext==='mp3'||ext==='wav',player=Media.blocked?h('p',{class:'note'},'Esta tela não toca o arquivo aqui. Toque em Salvar no aparelho.'):h(audio?'audio':'video',{src:url,controls:true,playsInline:true});const note=h('p',{class:'note'},`${name} · ${(blob.size/1048576).toFixed(1)} MB`);
     if(info)note.textContent+=` · ${info.w}×${info.h} · cerca de ${Math.round(info.fps)} fps`+(info.fps<info.want*.85?` (o aparelho não alcançou ${info.want} fps; tente uma resolução menor)`:'');
     let dl=null;try{dl=await window.claude?.use?.('downloads')}catch(e){}this.last.dl=dl;
     Editor.sheet(audio?'Áudio pronto':'Vídeo pronto','result',h('div',{id:'result'},player),note,ext==='wav'&&dl?h('p',{class:'note'},'Aqui o WAV é salvo dentro de um .zip. Toque no arquivo em Arquivos para extrair.'):null,h('button',{class:'btn pri',onclick:()=>this.save()},'Salvar no aparelho'))},
@@ -678,7 +779,7 @@ const Exporter={opts:{short:0,fps:30,q:'high',kbps:192,sr:44100,depth:16,sync:10
     const local=cat(le(0x04034b50),common,nm),central=cat(le(0x02014b50),le(20,2),common,z(0,2),z(0,2),z(0,2),z(0,4),le(0),nm);
     return new Blob([local,blob,central,cat(le(0x06054b50),z(0,4),le(1,2),le(1,2),le(central.length),le(local.length+blob.size),z(0,2))],{type:'application/zip'})},
   async save(){let{blob,url,name,ext,dl}=this.last;
-    if(!dl){h('a',{href:url,download:name}).click();return}
+    if(!dl){try{const file=new File([blob],name,{type:blob.type});if(navigator.canShare?.({files:[file]})){await navigator.share({files:[file]});return}}catch(e){if(e.name==='AbortError')return}h('a',{href:url,download:name}).click();return}
     try{if(ext==='wav'){busy('Preparando o arquivo…');blob=await this.zip(blob,name);name=name.replace(/wav$/,'zip');busy(null)}
       await dl.save({filename:name,data:blob});toast('Arquivo entregue ao aparelho.')}
     catch(e){busy(null);toast(e.code==='declined'?'Salvamento cancelado.':e.code==='host_unavailable'?'Abra o VYRO no Safari ou no navegador para salvar o arquivo.':'Não foi possível salvar aqui. Abra o VYRO no navegador e tente de novo.')}}
@@ -956,7 +1057,7 @@ function beatWorker(input,sr,progress){
 function analyzeBeats(buffer,onProgress){
   const mono=new Float32Array(buffer.length);for(let c=0;c<buffer.numberOfChannels;c++){const d=buffer.getChannelData(c);for(let i=0;i<d.length;i++)mono[i]+=d[i]/buffer.numberOfChannels}
   return new Promise((ok,no)=>{let w;try{const url=URL.createObjectURL(new Blob([`${beatWorker};onmessage=e=>postMessage({done:beatWorker(e.data.mono,e.data.sr,p=>postMessage({p}))})`],{type:'text/javascript'}));w=new Worker(url);URL.revokeObjectURL(url)}catch(e){return ok(beatWorker(mono,buffer.sampleRate,onProgress))}
-    w.onmessage=e=>{if(e.data.done){w.terminate();ok(e.data.done)}else onProgress(e.data.p)};w.onerror=e=>{w.terminate();no(new Error(e.message||'falha na análise'))};w.postMessage({mono,sr:buffer.sampleRate},[mono.buffer])})
+    w.onmessage=e=>{if(e.data.done){w.terminate();ok(e.data.done)}else onProgress(e.data.p)};/* telas que bloqueiam o segundo plano: faz a análise aqui mesmo */w.onerror=()=>{w.terminate();try{ok(beatWorker(mono,buffer.sampleRate,onProgress))}catch(e){no(e)}};w.postMessage({mono,sr:buffer.sampleRate})})
 }
 
 /* ========= Planejamento dos cortes ========= */
@@ -1044,7 +1145,7 @@ const AutoEdit={videos:[],music:null,analysis:null,result:null,seed:1,mode:'ref'
    ========================================================================= */
 const AW=64;
 const Analyzer={
-  async open(m){const v=h('video',{muted:true,playsInline:true,preload:'auto'});v.setAttribute('muted','');v.setAttribute('playsinline','');$('#pool').append(v);
+  async open(m){const v=Media.element(m.mode);$('#pool').append(v);
     const loaded=Media.once(v,'loadeddata',20000);await Media.attach(v,m.blob,m.mode||'url',Media.url(m.id));v.play().then(()=>v.pause()).catch(()=>{});await loaded;
     const cv=h('canvas',{width:AW,height:AW}),g=cv.getContext('2d',{willReadFrequently:true});
     return{v,
@@ -1328,7 +1429,7 @@ const Proxy_={
   async make(m,progress,cancelled=()=>false){
     const k=Math.min(1,540/Math.min(m.w,m.h),960/Math.max(m.w,m.h)),w=Math.round(m.w*k/2)*2,hh=Math.round(m.h*k/2)*2,cfg=await this.codec(w,hh);
     if(!cfg)throw new Error('este navegador não sabe criar a versão leve. A prévia em qualidade Baixa continua disponível');
-    const v=h('video',{muted:true,playsInline:true,preload:'auto'});v.setAttribute('muted','');v.setAttribute('playsinline','');$('#pool').append(v);
+    const v=Media.element(m.mode);$('#pool').append(v);
     const samples=[];let desc,fail;const enc=new VideoEncoder({error:e=>fail=e,output:(ch,meta)=>{if(meta?.decoderConfig?.description)desc=new Uint8Array(meta.decoderConfig.description.slice(0));const b=new Uint8Array(ch.byteLength);ch.copyTo(b);samples.push({time:ch.timestamp/1e6,size:b.length,part:new Blob([b]),key:ch.type==='key'})}});
     try{const loaded=Media.once(v,'loadeddata',20000);await Media.attach(v,m.blob,m.mode||'url',Media.url(m.id));v.play().then(()=>v.pause()).catch(()=>{});await loaded;
       enc.configure(cfg);const cv=h('canvas',{width:w,height:hh}),g=cv.getContext('2d'),fps=24,n=Math.max(1,Math.floor(m.duration*fps));
